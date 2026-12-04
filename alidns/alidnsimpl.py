@@ -1,217 +1,278 @@
+"""模拟阿里云 DNS (Alidns) OpenAPI 的本地网关。"""
+
 import json
+import os
 import uuid
-import base64
-import hmac
-import hashlib
-from urllib.parse import quote, unquote
-from fastapi import FastAPI, HTTPException, Request, Query
-from sqlalchemy import create_engine, Column, String, Integer
+from contextlib import contextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    DateTime,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    func,
+)
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 import etcd3
 
-# --- 配置 ---
-MYSQL_URL = "mysql+pymysql://root:root@127.0.0.1:33306/dns_db"
-ETCD_HOST = "localhost"
-EXPECTED_AK = "abc"
-EXPECTED_SK = "xyz"
+from .signer import verify as verify_signature
+
+# --- 配置：均可用环境变量覆盖 ---
+MYSQL_URL = os.getenv('ALIDNS_MYSQL_URL', 'mysql+pymysql://root:root@127.0.0.1:33306/dns_db')
+ETCD_HOST = os.getenv('ALIDNS_ETCD_HOST', 'localhost')
+EXPECTED_AK = os.getenv('ALIDNS_AK', 'abc')
+EXPECTED_SK = os.getenv('ALIDNS_SK', 'xyz')
+ETCD_PREFIX = '/skydns'
 
 
-def aliyun_quote(s):
-    """阿里云要求的百分号编码规则"""
-    res = quote(str(s), safe='~')
-    return res.replace('+', '%20').replace('*', '%2A').replace('%7E', '~')
-
-
-def verify_signature(method: str, all_params: dict, secret: str):
-    """验证签名核心逻辑"""
-    if "Signature" not in all_params:
-        return False
-
-    # 1. 提取并移除 Signature
-    received_sig = unquote(all_params.pop("Signature"))
-
-    # 2. 参数按 Key 排序
-    sorted_keys = sorted(all_params.keys())
-
-    # 3. 构造规范化查询字符串
-    canonicalized_qs = "&".join([f"{aliyun_quote(k)}={aliyun_quote(all_params[k])}" for k in sorted_keys])
-
-    # 4. 构造待签名字符串 StringToSign
-    string_to_sign = f"{method.upper()}&{aliyun_quote('/')}&{aliyun_quote(canonicalized_qs)}"
-
-    # 5. 计算 HMAC-SHA1
-    key = (secret + "&").encode('utf-8')
-    h = hmac.new(key, string_to_sign.encode('utf-8'), hashlib.sha1)
-    computed_sig = base64.b64encode(h.digest()).decode('utf-8')
-
-    return computed_sig == received_sig
-
-
-# --- 数据库模型 ---
+# --- 数据库模型：与 README 中的建表 SQL 保持一致 ---
 Base = declarative_base()
 
 
 class AliyunDnsRecord(Base):
     __tablename__ = 'aliyun_dns_record'
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    record_id = Column(String(64), unique=True)
-    sub_domain = Column(String(128))
-    domain_name = Column(String(128))
-    public_ip = Column(String(64))
-    type = Column(String(10))
-    status = Column(String(20))
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    record_id = Column(String(64), unique=True, nullable=False)
+    email = Column(String(128))
+    cluster_id = Column(String(64))
+    sub_domain = Column(String(128), nullable=False)
+    domain_name = Column(String(128), nullable=False)
+    public_ip = Column(String(64), nullable=False)
+    type = Column(String(10), default='A')
+    status = Column(String(20), default='Enable')
+    line = Column(String(20), default='default')
+    ttl = Column(Integer, default=600)
+    weight = Column(Integer, default=1)
+    description = Column(Text)
+    cluster_name = Column(String(128))
+    create_time = Column(DateTime, server_default=func.current_timestamp())
 
 
-engine = create_engine(MYSQL_URL)
+engine = create_engine(MYSQL_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine)
 
-# --- Etcd 联动逻辑 ---
-try:
-    etcd = etcd3.client(host=ETCD_HOST)
-except Exception as e:
-    print(f"Warning: Etcd connection failed: {e}")
+# etcd3 客户端为懒连接，构造时不会真正建连；连接错误会在实际读写时抛出
+etcd = etcd3.client(host=ETCD_HOST)
 
-
-def sync_to_etcd(rr: str, domain: str, ip: str, action: str = "PUT"):
-    """CoreDNS etcd 插件要求的路径格式: /skydns/com/domain/rr"""
-    # 域名反转并补齐末尾的点 (CoreDNS 惯例)
-    domain_with_dot = domain if domain.endswith('.') else f"{domain}."
-    parts = domain_with_dot.strip('.').split('.')
-    reverse_path = "/".join(reversed(parts))
-    key = f"/skydns/{reverse_path}/{rr}"
-
-    if action == "PUT":
-        # 必须包含 host 字段，CoreDNS 才能解析
-        value = json.dumps({"host": ip, "ttl": 600})
-        etcd.put(key, value)
-    elif action == "DELETE":
-        etcd.delete(key)
-
-
-# --- FastAPI 兼容接口 ---
 app = FastAPI()
 
 
-@app.api_route("/", methods=["GET", "POST"])
-async def alidns_gateway(request: Request, Action: str = Query(...)):
-    # 阿里云 SDK 参数可能在 Query 也可能在 Body，这里统一处理
+def error_response(code, message, request_id, status_code):
+    return JSONResponse(
+        status_code=status_code,
+        content={'Code': code, 'Message': message, 'RequestId': request_id},
+    )
+
+
+def as_int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+# --- Etcd 联动 ---
+# 每条解析记录使用独立子键 /skydns/{反序域名}/{RR}/{RecordId}，
+# CoreDNS 会递归读取该前缀下的所有子键，从而对同一 RR 返回多条 A 记录。
+def rr_base_key(rr, domain):
+    domain_with_dot = domain if domain.endswith('.') else f'{domain}.'
+    parts = domain_with_dot.strip('.').split('.')
+    reverse_path = '/'.join(reversed(parts))
+    return f'{ETCD_PREFIX}/{reverse_path}/{rr}'
+
+
+def rr_prefix(rr, domain):
+    return rr_base_key(rr, domain) + '/'
+
+
+def snapshot_rr(rr, domain):
+    """保存变更前该 RR 下的全部 etcd 键值，供失败时回滚。"""
+    base = rr_base_key(rr, domain)
+    entries = []
+    legacy, _ = etcd.get(base)
+    if legacy is not None:
+        entries.append((base, legacy))
+    for value, metadata in etcd.get_prefix(rr_prefix(rr, domain)):
+        entries.append((metadata['key'], value))
+    return {'base': base, 'prefix': rr_prefix(rr, domain), 'entries': entries}
+
+
+def restore_rr(snapshot):
+    try:
+        etcd.delete_prefix(snapshot['prefix'])
+        etcd.delete(snapshot['base'])
+        for key, value in snapshot['entries']:
+            etcd.put(key, value)
+    except Exception as exc:
+        print(f'Warning: failed to restore etcd state: {exc}')
+
+
+def refresh_rr(db, rr, domain):
+    """按数据库当前状态重建该 RR 下的全部 etcd 子键。"""
+    etcd.delete_prefix(rr_prefix(rr, domain))
+    etcd.delete(rr_base_key(rr, domain))  # 兼容并清理旧版无子键格式
+    rows = db.query(AliyunDnsRecord).filter_by(
+        sub_domain=rr, domain_name=domain, status='Enable').all()
+    for row in rows:
+        key = f'{rr_prefix(rr, domain)}{row.record_id}'
+        etcd.put(key, json.dumps({'host': row.public_ip, 'ttl': as_int(row.ttl, 600)}))
+
+
+@contextmanager
+def db_etcd_transaction(db, rr_pairs):
+    """先同步 etcd 再提交数据库；任一步失败则回滚数据库并还原 etcd。"""
+    pairs = list(dict.fromkeys(rr_pairs))
+    snapshots = [(rr, domain, snapshot_rr(rr, domain)) for rr, domain in pairs]
+    try:
+        yield
+        db.commit()
+    except Exception:
+        db.rollback()
+        for _, _, snapshot in snapshots:
+            restore_rr(snapshot)
+        raise
+
+
+async def collect_params(request):
+    """统一收集 Query、form 与 JSON 中的参数，消除对参数位置的依赖。"""
     params = dict(request.query_params)
-    content_type = request.headers.get("Content-Type", "")
-    if request.method == "POST" and "application/x-www-form-urlencoded" in content_type:
-        form_data = await request.form()
-        params.update({k: v for k, v in form_data.items()})
+    content_type = request.headers.get('Content-Type', '')
+    if request.method == 'POST':
+        if 'application/x-www-form-urlencoded' in content_type or 'multipart/form-data' in content_type:
+            form = await request.form()
+            params.update({k: v for k, v in form.items()})
+        elif 'application/json' in content_type:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    params.update({str(k): str(v) for k, v in body.items()})
+            except Exception:
+                pass
+    return params
 
-    if not verify_signature(request.method, params.copy(), EXPECTED_SK):
-        raise HTTPException(status_code=403, detail="SignatureDoesNotMatch")
 
-    Action = params.get("Action")
-    db = SessionLocal()
+@app.api_route('/', methods=['GET', 'POST'])
+async def alidns_gateway(request: Request):
+    params = await collect_params(request)
     request_id = str(uuid.uuid4()).upper()
 
+    if not verify_signature(request.method, params, EXPECTED_AK, EXPECTED_SK):
+        return error_response('SignatureDoesNotMatch', 'Request signature mismatch.', request_id, 403)
+
+    action = params.get('Action')
+    db = SessionLocal()
     try:
-        # 1. AddDomainRecord (对应 SDK: addDomainRecord)
-        if Action == "AddDomainRecord":
-            rid = str(uuid.uuid4().int)[:14]  # 模拟阿里云的 RecordId
-            rr = params.get("RR")
-            domain = params.get("DomainName")
-            value = params.get("Value")
+        # 1. AddDomainRecord
+        if action == 'AddDomainRecord':
+            rr = params.get('RR')
+            domain = params.get('DomainName')
+            value = params.get('Value')
+            if not all([rr, domain, value]):
+                return error_response('InvalidParameter', 'RR, DomainName and Value are required.', request_id, 400)
 
-            new_rec = AliyunDnsRecord(
-                record_id=rid, sub_domain=rr, domain_name=domain,
-                public_ip=value, type=params.get("Type", "A"), status="Enable"
+            rid = str(uuid.uuid4().int)[:14]
+            record = AliyunDnsRecord(
+                record_id=rid, sub_domain=rr, domain_name=domain, public_ip=value,
+                type=params.get('Type', 'A'), status='Enable',
+                line=params.get('Line', 'default'), ttl=as_int(params.get('TTL'), 600),
+                weight=as_int(params.get('Weight'), 1), email=params.get('Email'),
+                cluster_id=params.get('ClusterId'), cluster_name=params.get('ClusterName'),
+                description=params.get('Description'),
             )
-            db.add(new_rec)
-            sync_to_etcd(rr, domain, value)
-            db.commit()
+            with db_etcd_transaction(db, [(rr, domain)]):
+                db.add(record)
+                refresh_rr(db, rr, domain)
+            return {'RequestId': request_id, 'RecordId': rid}
 
-            # 返回结构必须完全符合 SDK Model 的字段名 (PascalCase)
-            return {"RequestId": request_id, "RecordId": rid}
+        # 2. DescribeSubDomainRecords
+        if action == 'DescribeSubDomainRecords':
+            sub_domain = params.get('SubDomain', '').strip('.')
+            if not sub_domain:
+                return error_response('InvalidParameter', 'SubDomain is required.', request_id, 400)
+            labels = sub_domain.split('.')
+            rr = labels[0]
+            domain = '.'.join(labels[1:]) if len(labels) > 1 else None
 
-        # 2. DescribeSubDomainRecords (对应 SDK: describeSubDomainRecords)
-        elif Action == "DescribeSubDomainRecords":
-            sub_domain_full = params.get("SubDomain", "")
-            rr = sub_domain_full.split('.')[0] if '.' in sub_domain_full else sub_domain_full
-
-            records = db.query(AliyunDnsRecord).filter_by(sub_domain=rr).all()
-
-            # SDK 预期结构: Body -> DomainRecords -> Record (List)
-            resp_records = []
-            for r in records:
-                resp_records.append({
-                    "RecordId": r.record_id,
-                    "RR": r.sub_domain,
-                    "Type": r.type,
-                    "Value": r.public_ip,
-                    "DomainName": r.domain_name,
-                    "Status": r.status
-                })
-
+            query = db.query(AliyunDnsRecord).filter_by(sub_domain=rr)
+            if domain:
+                query = query.filter_by(domain_name=domain)
+            records = query.all()
             return {
-                "RequestId": request_id,
-                "TotalCount": len(resp_records),
-                "DomainRecords": {"Record": resp_records}
+                'RequestId': request_id,
+                'TotalCount': len(records),
+                'DomainRecords': {'Record': [{
+                    'RecordId': r.record_id, 'RR': r.sub_domain, 'Type': r.type,
+                    'Value': r.public_ip, 'DomainName': r.domain_name, 'Status': r.status,
+                    'TTL': r.ttl, 'Line': r.line, 'Weight': r.weight,
+                } for r in records]},
             }
 
-        # 3. DeleteSubDomainRecords (对应 SDK: deleteSubDomainRecords)
-        elif Action == "DeleteSubDomainRecords":
-            rr = params.get("RR")
-            domain = params.get("DomainName")
+        # 3. DeleteSubDomainRecords
+        if action == 'DeleteSubDomainRecords':
+            rr = params.get('RR')
+            domain = params.get('DomainName')
+            if not rr or not domain:
+                return error_response('InvalidParameter', 'RR and DomainName are required.', request_id, 400)
+            with db_etcd_transaction(db, [(rr, domain)]):
+                db.query(AliyunDnsRecord).filter_by(
+                    sub_domain=rr, domain_name=domain).delete(synchronize_session=False)
+                refresh_rr(db, rr, domain)
+            return {'RequestId': request_id}
 
-            db.query(AliyunDnsRecord).filter_by(sub_domain=rr, domain_name=domain).delete()
-            sync_to_etcd(rr, domain, "", action="DELETE")
-            db.commit()
-            return {"RequestId": request_id}
-
-        elif Action == "UpdateDomainRecord":
-            rid = params.get("RecordId")
-            # 兼容 SDK 的大写参数名
-            new_rr = params.get("RR")
-            new_value = params.get("Value")
-
-            # 根据 rid 查库，获取域名
+        # 4. UpdateDomainRecord
+        if action == 'UpdateDomainRecord':
+            rid = params.get('RecordId')
             record = db.query(AliyunDnsRecord).filter_by(record_id=rid).first()
+            if not record:
+                return error_response('InvalidRecordId.NotFound', f'RecordId {rid} not found.', request_id, 404)
+            old_pair = (record.sub_domain, record.domain_name)
+            new_rr = params.get('RR', old_pair[0])
+            new_domain = params.get('DomainName', old_pair[1])
 
-            if record:
-                # 保存旧的信息用于删除 etcd
-                old_rr = record.sub_domain
-                domain = record.domain_name  # 从数据库取，不需要 curl 传
-
-                # 2. 删除旧的 Etcd Key
-                sync_to_etcd(old_rr, domain, "", action="DELETE")
-
-                # 3. 更新数据库
+            with db_etcd_transaction(db, [old_pair, (new_rr, new_domain)]):
                 record.sub_domain = new_rr
-                record.public_ip = new_value
+                record.domain_name = new_domain
+                for key, field in (('Value', 'public_ip'), ('Type', 'type'), ('Line', 'line')):
+                    if key in params:
+                        setattr(record, field, params[key])
+                for key, field in (('TTL', 'ttl'), ('Weight', 'weight')):
+                    if key in params:
+                        setattr(record, field, as_int(params[key], getattr(record, field)))
+                refresh_rr(db, old_pair[0], old_pair[1])
+                if (new_rr, new_domain) != old_pair:
+                    refresh_rr(db, new_rr, new_domain)
+            return {'RequestId': request_id, 'RecordId': rid}
 
-                # 4. 写入新的 Etcd Key (使用数据库里的 domain_name)
-                sync_to_etcd(new_rr, domain, new_value, action="PUT")
-
-                db.commit()
-                return {"RequestId": request_id, "RecordId": rid}
-            else:
-                return {"RequestId": request_id, "Message": "RecordId not found"}, 404
         # 5. SetDomainRecordStatus
-        elif Action == "SetDomainRecordStatus":
-            rid = params.get("RecordId")
-            status = params.get("Status")
+        if action == 'SetDomainRecordStatus':
+            rid = params.get('RecordId')
+            status = params.get('Status')
+            if status not in ('Enable', 'Disable'):
+                return error_response('InvalidParameter', 'Status must be Enable or Disable.', request_id, 400)
             record = db.query(AliyunDnsRecord).filter_by(record_id=rid).first()
-            if record:
+            if not record:
+                return error_response('InvalidRecordId.NotFound', f'RecordId {rid} not found.', request_id, 404)
+            with db_etcd_transaction(db, [(record.sub_domain, record.domain_name)]):
                 record.status = status
-                if status == "Enable":
-                    sync_to_etcd(record.sub_domain, record.domain_name, record.public_ip)
-                else:
-                    sync_to_etcd(record.sub_domain, record.domain_name, "", action="DELETE")
-                db.commit()
-            return {"RequestId": request_id}
+                refresh_rr(db, record.sub_domain, record.domain_name)
+            return {'RequestId': request_id}
 
-    except Exception as e:
-        print(f"Error: {e}")
-        return {"RequestId": request_id, "Message": str(e)}, 500
+        return error_response('InvalidAction', f'Unsupported Action: {action}.', request_id, 400)
+
+    except Exception as exc:
+        print(f'Error: {exc}')
+        return error_response('InternalError', str(exc), request_id, 500)
     finally:
         db.close()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host='0.0.0.0', port=8000)
