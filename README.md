@@ -19,6 +19,7 @@ pip install fastapi uvicorn etcd3 sqlalchemy pymysql
 | `ALIDNS_AK` | `abc` | AccessKeyId |
 | `ALIDNS_SK` | `xyz` | AccessKeySecret |
 | `ALIDNS_URL` | `https://127.0.0.1:8001/` | 签名工具使用的服务地址 |
+| `ALIDNS_STRICT_DOMAIN` | （空，关闭） | 设为 `1` 后，添加/查询记录前校验域名已通过 `AddDomain` 登记（对齐真实阿里云行为） |
 
 数据库 schema：
 
@@ -43,6 +44,20 @@ CREATE TABLE `aliyun_dns_record` (
   UNIQUE KEY `uk_record_id` (`record_id`),
   INDEX `idx_email_cluster` (`email`, `cluster_id`),
   INDEX `idx_sub_domain` (`sub_domain`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE `aliyun_dns_domain` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `domain_id` VARCHAR(64) NOT NULL COMMENT '阿里云域名ID',
+  `domain_name` VARCHAR(128) NOT NULL COMMENT '域名名称',
+  `email` VARCHAR(128) DEFAULT NULL,
+  `cluster_id` VARCHAR(64) DEFAULT NULL,
+  `cluster_name` VARCHAR(128) DEFAULT NULL,
+  `remark` VARCHAR(256) DEFAULT NULL,
+  `create_time` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_domain_id` (`domain_id`),
+  UNIQUE KEY `uk_domain_name` (`domain_name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 ```
 
@@ -99,6 +114,36 @@ curl -k "$URL"
 
 # 删除
 URL=$(python sign_request.py Action=DeleteSubDomainRecords DomainName=test.cog RR=dev)
+curl -k "$URL"
+
+# 按记录 ID 删除单条
+URL=$(python sign_request.py Action=DeleteDomainRecord RecordId=10832296992754)
+curl -k "$URL"
+
+# 查询单条记录详情
+URL=$(python sign_request.py Action=DescribeDomainRecordInfo RecordId=10832296992754)
+curl -k "$URL"
+
+# 按域名分页列出记录（支持 Type / RRKeyWord / KeyWord 过滤）
+URL=$(python sign_request.py Action=DescribeDomainRecords DomainName=test.cog PageNumber=1 PageSize=20)
+curl -k "$URL"
+
+# --- 域名管理 ---
+
+# 添加域名（严格模式下必须先登记域名才能添加记录）
+URL=$(python sign_request.py Action=AddDomain DomainName=test.cog)
+curl -k "$URL"
+
+# 列出域名（分页，支持 KeyWord 过滤）
+URL=$(python sign_request.py Action=DescribeDomains PageNumber=1 PageSize=20)
+curl -k "$URL"
+
+# 查询单个域名信息
+URL=$(python sign_request.py Action=DescribeDomainInfo DomainName=test.cog)
+curl -k "$URL"
+
+# 删除域名（同时删除该域名下的全部解析记录及 etcd 数据）
+URL=$(python sign_request.py Action=DeleteDomain DomainName=test.cog)
 curl -k "$URL"
 
 dig @127.0.0.1 dev.test.cog

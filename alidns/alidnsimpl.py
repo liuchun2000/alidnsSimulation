@@ -29,6 +29,8 @@ ETCD_HOST = os.getenv('ALIDNS_ETCD_HOST', 'localhost')
 EXPECTED_AK = os.getenv('ALIDNS_AK', 'abc')
 EXPECTED_SK = os.getenv('ALIDNS_SK', 'xyz')
 ETCD_PREFIX = '/skydns'
+# 严格模式下，添加/查询记录前校验域名已通过 AddDomain 登记；默认关闭以兼容旧用法
+DOMAIN_STRICT = os.getenv('ALIDNS_STRICT_DOMAIN', '').lower() not in ('', '0', 'false')
 
 
 # --- 数据库模型：与 README 中的建表 SQL 保持一致 ---
@@ -38,7 +40,8 @@ Base = declarative_base()
 class AliyunDnsRecord(Base):
     __tablename__ = 'aliyun_dns_record'
 
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    # MySQL 用 BIGINT 自增；sqlite（本地开发/测试）降级为 INTEGER 自增
+    id = Column(BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True)
     record_id = Column(String(64), unique=True, nullable=False)
     email = Column(String(128))
     cluster_id = Column(String(64))
@@ -52,6 +55,19 @@ class AliyunDnsRecord(Base):
     weight = Column(Integer, default=1)
     description = Column(Text)
     cluster_name = Column(String(128))
+    create_time = Column(DateTime, server_default=func.current_timestamp())
+
+
+class AliyunDnsDomain(Base):
+    __tablename__ = 'aliyun_dns_domain'
+
+    id = Column(BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True)
+    domain_id = Column(String(64), unique=True, nullable=False)
+    domain_name = Column(String(128), unique=True, nullable=False)
+    email = Column(String(128))
+    cluster_id = Column(String(64))
+    cluster_name = Column(String(128))
+    remark = Column(String(256))
     create_time = Column(DateTime, server_default=func.current_timestamp())
 
 
@@ -76,6 +92,45 @@ def as_int(value, default):
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def page_params(params):
+    """解析 PageNumber / PageSize 分页参数，PageSize 上限 100。"""
+    page = max(1, as_int(params.get('PageNumber'), 1))
+    size = min(100, max(1, as_int(params.get('PageSize'), 20)))
+    return page, size
+
+
+def record_json(record):
+    """将数据库记录序列化为阿里云 API 的 Record 响应结构。"""
+    return {
+        'RecordId': record.record_id,
+        'RR': record.sub_domain,
+        'Type': record.type,
+        'Value': record.public_ip,
+        'DomainName': record.domain_name,
+        'Status': record.status,
+        'Locked': False,
+        'TTL': record.ttl,
+        'Line': record.line,
+        'Weight': record.weight,
+        'Priority': None,
+    }
+
+
+def ensure_domain(db, domain, request_id):
+    """严格模式下校验域名已登记，未登记返回错误响应，否则返回 None。"""
+    if not DOMAIN_STRICT:
+        return None
+    name = (domain or '').strip('.').lower()
+    exists = db.query(AliyunDnsDomain).filter_by(domain_name=name).first()
+    if not exists:
+        return error_response(
+            'InvalidDomain.NoExist',
+            f'Domain {domain} does not exist. Add it via AddDomain first.',
+            request_id, 400,
+        )
+    return None
 
 
 # --- Etcd 联动 ---
@@ -176,6 +231,9 @@ async def alidns_gateway(request: Request):
             value = params.get('Value')
             if not all([rr, domain, value]):
                 return error_response('InvalidParameter', 'RR, DomainName and Value are required.', request_id, 400)
+            invalid_domain = ensure_domain(db, domain, request_id)
+            if invalid_domain:
+                return invalid_domain
 
             rid = str(uuid.uuid4().int)[:14]
             record = AliyunDnsRecord(
@@ -203,15 +261,15 @@ async def alidns_gateway(request: Request):
             query = db.query(AliyunDnsRecord).filter_by(sub_domain=rr)
             if domain:
                 query = query.filter_by(domain_name=domain)
-            records = query.all()
+            page, size = page_params(params)
+            total = query.count()
+            records = query.order_by(AliyunDnsRecord.id).offset((page - 1) * size).limit(size).all()
             return {
                 'RequestId': request_id,
-                'TotalCount': len(records),
-                'DomainRecords': {'Record': [{
-                    'RecordId': r.record_id, 'RR': r.sub_domain, 'Type': r.type,
-                    'Value': r.public_ip, 'DomainName': r.domain_name, 'Status': r.status,
-                    'TTL': r.ttl, 'Line': r.line, 'Weight': r.weight,
-                } for r in records]},
+                'TotalCount': total,
+                'PageNumber': page,
+                'PageSize': size,
+                'DomainRecords': {'Record': [record_json(r) for r in records]},
             }
 
         # 3. DeleteSubDomainRecords
@@ -235,6 +293,10 @@ async def alidns_gateway(request: Request):
             old_pair = (record.sub_domain, record.domain_name)
             new_rr = params.get('RR', old_pair[0])
             new_domain = params.get('DomainName', old_pair[1])
+            if new_domain != old_pair[1]:
+                invalid_domain = ensure_domain(db, new_domain, request_id)
+                if invalid_domain:
+                    return invalid_domain
 
             with db_etcd_transaction(db, [old_pair, (new_rr, new_domain)]):
                 record.sub_domain = new_rr
@@ -262,6 +324,148 @@ async def alidns_gateway(request: Request):
             with db_etcd_transaction(db, [(record.sub_domain, record.domain_name)]):
                 record.status = status
                 refresh_rr(db, record.sub_domain, record.domain_name)
+            return {'RequestId': request_id}
+
+        # 6. DeleteDomainRecord
+        if action == 'DeleteDomainRecord':
+            rid = params.get('RecordId')
+            record = db.query(AliyunDnsRecord).filter_by(record_id=rid).first()
+            if not record:
+                return error_response('InvalidRecordId.NotFound', f'RecordId {rid} not found.', request_id, 404)
+            with db_etcd_transaction(db, [(record.sub_domain, record.domain_name)]):
+                db.delete(record)
+                refresh_rr(db, record.sub_domain, record.domain_name)
+            return {'RequestId': request_id, 'RecordId': rid}
+
+        # 7. DescribeDomainRecordInfo
+        if action == 'DescribeDomainRecordInfo':
+            rid = params.get('RecordId')
+            record = db.query(AliyunDnsRecord).filter_by(record_id=rid).first()
+            if not record:
+                return error_response('InvalidRecordId.NotFound', f'RecordId {rid} not found.', request_id, 404)
+            info = record_json(record)
+            info.update({
+                'RequestId': request_id,
+                'CreateTime': record.create_time,
+                'Description': record.description,
+                'Email': record.email,
+                'ClusterId': record.cluster_id,
+                'ClusterName': record.cluster_name,
+            })
+            return info
+
+        # 8. DescribeDomainRecords
+        if action == 'DescribeDomainRecords':
+            domain = (params.get('DomainName') or '').strip('.').lower()
+            if not domain:
+                return error_response('InvalidParameter', 'DomainName is required.', request_id, 400)
+            invalid_domain = ensure_domain(db, domain, request_id)
+            if invalid_domain:
+                return invalid_domain
+            query = db.query(AliyunDnsRecord).filter(
+                func.lower(AliyunDnsRecord.domain_name) == domain)
+            rtype = params.get('Type')
+            if rtype:
+                query = query.filter_by(type=rtype)
+            rr = params.get('RRKeyWord')
+            if rr:
+                query = query.filter(AliyunDnsRecord.sub_domain.like(f'%{rr}%'))
+            keyword = params.get('KeyWord')
+            if keyword:
+                like = f'%{keyword}%'
+                query = query.filter(
+                    AliyunDnsRecord.sub_domain.like(like)
+                    | AliyunDnsRecord.public_ip.like(like)
+                    | AliyunDnsRecord.description.like(like))
+            page, size = page_params(params)
+            total = query.count()
+            records = query.order_by(AliyunDnsRecord.id).offset((page - 1) * size).limit(size).all()
+            return {
+                'RequestId': request_id,
+                'TotalCount': total,
+                'PageNumber': page,
+                'PageSize': size,
+                'DomainRecords': {'Record': [record_json(r) for r in records]},
+            }
+
+        # 9. AddDomain
+        if action == 'AddDomain':
+            domain = (params.get('DomainName') or '').strip('.').lower()
+            if not domain:
+                return error_response('InvalidParameter', 'DomainName is required.', request_id, 400)
+            if db.query(AliyunDnsDomain).filter_by(domain_name=domain).first():
+                return error_response('DomainAlreadyExists', f'Domain {domain} already exists.', request_id, 400)
+            did = str(uuid.uuid4().int)[:14]
+            domain_row = AliyunDnsDomain(
+                domain_id=did, domain_name=domain, email=params.get('Email'),
+                cluster_id=params.get('ClusterId'), cluster_name=params.get('ClusterName'),
+                remark=params.get('Remark'),
+            )
+            db.add(domain_row)
+            db.commit()
+            return {'RequestId': request_id, 'DomainId': did, 'DomainName': domain}
+
+        # 10. DescribeDomains
+        if action == 'DescribeDomains':
+            page, size = page_params(params)
+            query = db.query(AliyunDnsDomain)
+            keyword = params.get('KeyWord')
+            if keyword:
+                query = query.filter(AliyunDnsDomain.domain_name.like(f'%{keyword}%'))
+            total = query.count()
+            domains = query.order_by(AliyunDnsDomain.id).offset((page - 1) * size).limit(size).all()
+            return {
+                'RequestId': request_id,
+                'TotalCount': total,
+                'PageNumber': page,
+                'PageSize': size,
+                'Domains': {'Domain': [{
+                    'DomainId': d.domain_id,
+                    'DomainName': d.domain_name,
+                    'Email': d.email,
+                    'ClusterId': d.cluster_id,
+                    'ClusterName': d.cluster_name,
+                    'Remark': d.remark,
+                    'CreateTime': d.create_time,
+                } for d in domains]},
+            }
+
+        # 11. DescribeDomainInfo
+        if action == 'DescribeDomainInfo':
+            domain = (params.get('DomainName') or '').strip('.').lower()
+            if not domain:
+                return error_response('InvalidParameter', 'DomainName is required.', request_id, 400)
+            domain_row = db.query(AliyunDnsDomain).filter_by(domain_name=domain).first()
+            if not domain_row:
+                return error_response('InvalidDomain.NoExist', f'Domain {domain} does not exist.', request_id, 404)
+            return {
+                'RequestId': request_id,
+                'DomainId': domain_row.domain_id,
+                'DomainName': domain_row.domain_name,
+                'Email': domain_row.email,
+                'ClusterId': domain_row.cluster_id,
+                'ClusterName': domain_row.cluster_name,
+                'Remark': domain_row.remark,
+                'CreateTime': domain_row.create_time,
+            }
+
+        # 12. DeleteDomain
+        if action == 'DeleteDomain':
+            domain = (params.get('DomainName') or '').strip('.').lower()
+            if not domain:
+                return error_response('InvalidParameter', 'DomainName is required.', request_id, 400)
+            domain_row = db.query(AliyunDnsDomain).filter_by(domain_name=domain).first()
+            if not domain_row:
+                return error_response('InvalidDomain.NoExist', f'Domain {domain} does not exist.', request_id, 404)
+            rr_pairs = [(row.sub_domain, row.domain_name) for row in db.query(
+                AliyunDnsRecord.sub_domain, AliyunDnsRecord.domain_name
+            ).filter(func.lower(AliyunDnsRecord.domain_name) == domain).distinct()]
+            with db_etcd_transaction(db, rr_pairs):
+                db.query(AliyunDnsRecord).filter(
+                    func.lower(AliyunDnsRecord.domain_name) == domain).delete(synchronize_session=False)
+                for rr, domain_name in rr_pairs:
+                    refresh_rr(db, rr, domain_name)
+                db.delete(domain_row)
             return {'RequestId': request_id}
 
         return error_response('InvalidAction', f'Unsupported Action: {action}.', request_id, 400)
